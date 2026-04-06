@@ -3267,7 +3267,7 @@ class AIAgent:
                 continue
 
             role = item.get("role")
-            if role in {"user", "assistant"}:
+            if role in {"user", "assistant", "system"}:
                 content = item.get("content", "")
                 if content is None:
                     content = ""
@@ -3282,6 +3282,81 @@ class AIAgent:
             )
 
         return normalized
+
+    def _is_github_responses_backend(self) -> bool:
+        return (
+            "models.github.ai" in self._base_url_lower
+            or "api.githubcopilot.com" in self._base_url_lower
+        )
+
+    def _supports_copilot_chat_completions(self) -> bool:
+        if self.provider != "copilot":
+            return False
+
+        try:
+            from hermes_cli.models import fetch_github_model_catalog, normalize_copilot_model_id
+        except Exception:
+            return False
+
+        try:
+            catalog = fetch_github_model_catalog(api_key=self.api_key)
+        except Exception:
+            catalog = None
+        if not catalog:
+            return False
+
+        normalized_model = normalize_copilot_model_id(
+            self.model,
+            catalog=catalog,
+            api_key=self.api_key,
+        ) or str(self.model or "").strip()
+        catalog_entry = next(
+            (
+                item for item in catalog
+                if str(item.get("id") or "").strip() == normalized_model
+            ),
+            None,
+        )
+        if not isinstance(catalog_entry, dict):
+            return False
+
+        supported_endpoints = {
+            str(endpoint).strip()
+            for endpoint in (catalog_entry.get("supported_endpoints") or [])
+            if str(endpoint).strip()
+        }
+        return "/chat/completions" in supported_endpoints
+
+    def _should_fallback_copilot_responses_to_chat(self, api_error: Exception) -> bool:
+        if self.provider != "copilot" or self.api_mode != "codex_responses":
+            return False
+
+        if getattr(api_error, "status_code", None) != 400:
+            return False
+
+        body = getattr(api_error, "body", None)
+        error_blob = body.get("error") if isinstance(body, dict) else None
+        error_code = ""
+        error_message = str(api_error or "").strip().lower()
+        if isinstance(error_blob, dict):
+            error_code = str(error_blob.get("code") or "").strip().lower()
+            error_message = str(error_blob.get("message") or error_message).strip().lower()
+
+        looks_like_model_not_supported = (
+            error_code == "model_not_supported"
+            or "model_not_supported" in error_message
+            or "requested model is not supported" in error_message
+        )
+        if not looks_like_model_not_supported:
+            return False
+
+        return self._supports_copilot_chat_completions()
+
+    def _activate_copilot_chat_fallback(self) -> bool:
+        if not self._supports_copilot_chat_completions():
+            return False
+        self.api_mode = "chat_completions"
+        return True
 
     def _preflight_codex_api_kwargs(
         self,
@@ -3307,7 +3382,10 @@ class AIAgent:
             instructions = ""
         if not isinstance(instructions, str):
             instructions = str(instructions)
-        instructions = instructions.strip() or DEFAULT_AGENT_IDENTITY
+        instructions = instructions.strip()
+        is_github_responses = self._is_github_responses_backend()
+        if not instructions and not is_github_responses:
+            instructions = DEFAULT_AGENT_IDENTITY
 
         normalized_input = self._preflight_codex_input_items(api_kwargs.get("input"))
 
@@ -5256,13 +5334,10 @@ class AIAgent:
             if api_messages and api_messages[0].get("role") == "system":
                 instructions = str(api_messages[0].get("content") or "").strip()
                 payload_messages = api_messages[1:]
-            if not instructions:
-                instructions = DEFAULT_AGENT_IDENTITY
 
-            is_github_responses = (
-                "models.github.ai" in self.base_url.lower()
-                or "api.githubcopilot.com" in self.base_url.lower()
-            )
+            is_github_responses = self._is_github_responses_backend()
+            if not instructions and not is_github_responses:
+                instructions = DEFAULT_AGENT_IDENTITY
 
             # Resolve reasoning effort: config > default (medium)
             reasoning_effort = "medium"
@@ -5273,10 +5348,15 @@ class AIAgent:
                 elif self.reasoning_config.get("effort"):
                     reasoning_effort = self.reasoning_config["effort"]
 
+            input_items = self._chat_messages_to_responses_input(payload_messages)
+            if is_github_responses and instructions:
+                input_items = [{"role": "system", "content": instructions}, *input_items]
+                instructions = ""
+
             kwargs = {
                 "model": self.model,
                 "instructions": instructions,
-                "input": self._chat_messages_to_responses_input(payload_messages),
+                "input": input_items,
                 "tools": self._responses_tools(),
                 "tool_choice": "auto",
                 "parallel_tool_calls": True,
@@ -8161,6 +8241,11 @@ class AIAgent:
                     ])) and not is_context_length_error
 
                     if is_client_error:
+                        if self._should_fallback_copilot_responses_to_chat(api_error):
+                            self._emit_status("⚠️ Copilot Responses rechazó el payload; cambiando a chat.completions...")
+                            if self._activate_copilot_chat_fallback():
+                                retry_count = 0
+                                continue
                         # Try fallback before aborting — a different provider
                         # may not have the same issue (rate limit, auth, etc.)
                         self._emit_status(f"⚠️ Non-retryable error (HTTP {status_code}) — trying fallback...")

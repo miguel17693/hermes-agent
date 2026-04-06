@@ -288,7 +288,7 @@ logger = logging.getLogger(__name__)
 _AGENT_PENDING_SENTINEL = object()
 
 
-def _resolve_runtime_agent_kwargs() -> dict:
+def _resolve_runtime_agent_kwargs(requested_provider: str | None = None) -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances."""
     from hermes_cli.runtime_provider import (
         resolve_runtime_provider,
@@ -297,7 +297,7 @@ def _resolve_runtime_agent_kwargs() -> dict:
 
     try:
         runtime = resolve_runtime_provider(
-            requested=os.getenv("HERMES_INFERENCE_PROVIDER"),
+            requested=requested_provider or os.getenv("HERMES_INFERENCE_PROVIDER"),
         )
     except Exception as exc:
         raise RuntimeError(format_runtime_provider_error(exc)) from exc
@@ -513,11 +513,11 @@ class GatewayRunner:
         self._agent_cache: Dict[str, tuple] = {}
         self._agent_cache_lock = _threading.Lock()
 
-        # Track active fallback model/provider when primary is rate-limited.
-        # Set after an agent run where fallback was activated; cleared when
-        # the primary model succeeds again or the user switches via /model.
-        self._effective_model: Optional[str] = None
-        self._effective_provider: Optional[str] = None
+        # Track active fallback route per session when the primary model is
+        # failing. Once a session falls back, future turns should keep using
+        # that working route instead of hammering the broken primary again.
+        # Key: session_key, Value: {"model": str, "provider": str | None}
+        self._effective_routes: Dict[str, Dict[str, Optional[str]]] = {}
 
         # Per-session model overrides from /model command.
         # Key: session_key, Value: dict with model/provider/api_key/base_url/api_mode
@@ -2378,7 +2378,7 @@ class GatewayRunner:
                             f"Adjust reset timing in config.yaml under session_reset."
                         )
                         try:
-                            session_info = self._format_session_info()
+                            session_info = self._format_session_info(session_key)
                             if session_info:
                                 notice = f"{notice}\n\n{session_info}"
                         except Exception:
@@ -3152,7 +3152,7 @@ class GatewayRunner:
             # Clear session env
             self._clear_session_env()
     
-    def _format_session_info(self) -> str:
+    def _format_session_info(self, session_key: str | None = None) -> str:
         """Resolve current model config and return a formatted info block.
 
         Surfaces model, provider, context length, and endpoint so gateway
@@ -3161,7 +3161,8 @@ class GatewayRunner:
         """
         from agent.model_metadata import get_model_context_length, DEFAULT_FALLBACK_CONTEXT
 
-        model = _resolve_gateway_model()
+        configured_model = _resolve_gateway_model()
+        configured_provider = None
         config_context_length = None
         provider = None
         base_url = None
@@ -3181,15 +3182,22 @@ class GatewayRunner:
                             config_context_length = int(raw_ctx)
                         except (TypeError, ValueError):
                             pass
-                    provider = model_cfg.get("provider") or None
+                    configured_provider = model_cfg.get("provider") or None
+                    provider = configured_provider
                     base_url = model_cfg.get("base_url") or None
         except Exception:
             pass
 
+        model, requested_provider = self._get_effective_route(
+            session_key,
+            configured_model,
+            configured_provider,
+        )
+
         # Resolve runtime credentials for probing
         try:
-            runtime = _resolve_runtime_agent_kwargs()
-            provider = provider or runtime.get("provider")
+            runtime = _resolve_runtime_agent_kwargs(requested_provider=requested_provider)
+            provider = runtime.get("provider") or provider
             base_url = base_url or runtime.get("base_url")
             api_key = runtime.get("api_key")
         except Exception:
@@ -3271,7 +3279,7 @@ class GatewayRunner:
         
         # Resolve session config info to surface to the user
         try:
-            session_info = self._format_session_info()
+            session_info = self._format_session_info(session_key)
         except Exception:
             session_info = ""
 
@@ -6043,6 +6051,45 @@ class GatewayRunner:
             with _lock:
                 self._agent_cache.pop(session_key, None)
 
+    def _get_effective_route(
+        self,
+        session_key: str | None,
+        default_model: str,
+        default_provider: str | None,
+    ) -> tuple[str, str | None]:
+        """Return the active route for this session, falling back to defaults."""
+        if not session_key:
+            return default_model, default_provider
+        route = getattr(self, "_effective_routes", {}).get(session_key) or {}
+        return route.get("model") or default_model, route.get("provider") or default_provider
+
+    def _set_effective_route(
+        self,
+        session_key: str | None,
+        *,
+        model: str | None,
+        provider: str | None,
+    ) -> None:
+        """Persist the currently-working route for this session."""
+        if not session_key or not model:
+            return
+        routes = getattr(self, "_effective_routes", None)
+        if routes is None:
+            self._effective_routes = {}
+            routes = self._effective_routes
+        routes[session_key] = {
+            "model": model,
+            "provider": provider,
+        }
+
+    def _clear_effective_route(self, session_key: str | None) -> None:
+        """Forget any persisted fallback route for this session."""
+        if not session_key:
+            return
+        routes = getattr(self, "_effective_routes", None)
+        if routes is not None:
+            routes.pop(session_key, None)
+
     async def _run_agent(
         self,
         message: str,
@@ -6376,7 +6423,7 @@ class GatewayRunner:
             except Exception:
                 pass
 
-            model = _resolve_gateway_model(user_config)
+            configured_model = _resolve_gateway_model(user_config)
 
             try:
                 runtime_kwargs = _resolve_runtime_agent_kwargs()
@@ -6387,6 +6434,22 @@ class GatewayRunner:
                     "api_calls": 0,
                     "tools": [],
                 }
+
+            model, requested_provider = self._get_effective_route(
+                session_key,
+                configured_model,
+                runtime_kwargs.get("provider"),
+            )
+            if requested_provider != runtime_kwargs.get("provider"):
+                try:
+                    runtime_kwargs = _resolve_runtime_agent_kwargs(requested_provider=requested_provider)
+                except Exception as exc:
+                    return {
+                        "final_response": f"⚠️ Provider authentication failed: {exc}",
+                        "messages": [],
+                        "api_calls": 0,
+                        "tools": [],
+                    }
 
             pr = self._provider_routing
             reasoning_config = self._load_reasoning_config()
@@ -6969,22 +7032,25 @@ class GatewayRunner:
                     "failed": True,
                 }
 
-            # Track fallback model state: if the agent switched to a
-            # fallback model during this run, persist it so /model shows
-            # the actually-active model instead of the config default.
+            # Persist fallback route per session. If fallback activated during
+            # this run, future turns should keep using it instead of hammering
+            # the broken primary again on every message.
             _agent = agent_holder[0]
             if _agent is not None and hasattr(_agent, 'model'):
                 _cfg_model = _resolve_gateway_model()
-                if _agent.model != _cfg_model:
-                    self._effective_model = _agent.model
-                    self._effective_provider = getattr(_agent, 'provider', None)
-                    # Fallback activated — evict cached agent so the next
-                    # message starts fresh and retries the primary model.
+                if getattr(_agent, '_fallback_activated', False):
+                    self._set_effective_route(
+                        session_key,
+                        model=_agent.model,
+                        provider=getattr(_agent, 'provider', None),
+                    )
+                    # The cached agent was created under the primary-route
+                    # signature but mutated in-place to the fallback. Evict it
+                    # so the next turn is rebuilt with the correct signature.
                     self._evict_cached_agent(session_key)
-                else:
-                    # Primary model worked — clear any stale fallback state
-                    self._effective_model = None
-                    self._effective_provider = None
+                elif _agent.model == _cfg_model:
+                    # Primary model worked — clear any stale fallback route.
+                    self._clear_effective_route(session_key)
 
             # Check if we were interrupted OR have a queued message (/queue).
             result = result_holder[0]

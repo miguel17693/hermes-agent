@@ -270,12 +270,27 @@ def test_build_api_kwargs_copilot_responses_omits_openai_only_fields(monkeypatch
     kwargs = agent._build_api_kwargs([{"role": "user", "content": "hi"}])
 
     assert kwargs["model"] == "gpt-5.4"
+    assert kwargs["instructions"] == ""
     assert kwargs["store"] is False
     assert kwargs["tool_choice"] == "auto"
     assert kwargs["parallel_tool_calls"] is True
     assert kwargs["reasoning"] == {"effort": "medium"}
     assert "prompt_cache_key" not in kwargs
     assert "include" not in kwargs
+
+
+def test_build_api_kwargs_copilot_responses_moves_system_prompt_into_input(monkeypatch):
+    agent = _build_copilot_agent(monkeypatch)
+    kwargs = agent._build_api_kwargs(
+        [
+            {"role": "system", "content": "You are Hermes."},
+            {"role": "user", "content": "Ping"},
+        ]
+    )
+
+    assert kwargs["instructions"] == ""
+    assert kwargs["input"][0] == {"role": "system", "content": "You are Hermes."}
+    assert kwargs["input"][1] == {"role": "user", "content": "Ping"}
 
 
 def test_build_api_kwargs_copilot_responses_omits_reasoning_for_non_reasoning_model(monkeypatch):
@@ -285,6 +300,43 @@ def test_build_api_kwargs_copilot_responses_omits_reasoning_for_non_reasoning_mo
     assert "reasoning" not in kwargs
     assert "include" not in kwargs
     assert "prompt_cache_key" not in kwargs
+
+
+def test_preflight_codex_api_kwargs_copilot_allows_empty_instructions_and_system_input(monkeypatch):
+    agent = _build_copilot_agent(monkeypatch)
+    preflight = agent._preflight_codex_api_kwargs(
+        {
+            "model": "gpt-5.4",
+            "instructions": "",
+            "input": [
+                {"role": "system", "content": "You are Hermes."},
+                {"role": "user", "content": "hi"},
+            ],
+            "tools": [],
+            "store": False,
+            "tool_choice": "auto",
+            "parallel_tool_calls": True,
+        }
+    )
+
+    assert preflight["instructions"] == ""
+    assert preflight["input"][0] == {"role": "system", "content": "You are Hermes."}
+    assert preflight["input"][1] == {"role": "user", "content": "hi"}
+
+
+class _FakeCopilotBadRequestError(Exception):
+    def __init__(self, *, message="The requested model is not supported.", code="model_not_supported"):
+        super().__init__(message)
+        self.status_code = 400
+        self.body = {"error": {"message": message, "code": code, "type": "invalid_request_error"}}
+
+
+def _chat_response(text: str):
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=text, tool_calls=None), finish_reason="stop")],
+        usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        model="gpt-5.4",
+    )
 
 
 def test_run_codex_stream_retries_when_completed_event_missing(monkeypatch):
@@ -793,6 +845,39 @@ def test_run_conversation_codex_continues_after_ack_for_directory_listing_prompt
         for msg in result["messages"]
     )
     assert any(msg.get("role") == "tool" and msg.get("tool_call_id") == "call_1" for msg in result["messages"])
+
+
+def test_copilot_model_not_supported_does_not_fallback_when_chat_not_supported(monkeypatch):
+    agent = _build_copilot_agent(monkeypatch)
+    monkeypatch.setattr(agent, "_supports_copilot_chat_completions", lambda: False)
+
+    err = _FakeCopilotBadRequestError()
+    assert agent._should_fallback_copilot_responses_to_chat(err) is False
+    assert agent._activate_copilot_chat_fallback() is False
+    assert agent.api_mode == "codex_responses"
+
+
+
+def test_run_conversation_copilot_stays_on_responses_when_chat_not_supported(monkeypatch):
+    agent = _build_copilot_agent(monkeypatch)
+    monkeypatch.setattr(agent, "_supports_copilot_chat_completions", lambda: False)
+
+    calls = {"count": 0}
+
+    def _fake_api_call(api_kwargs):
+        calls["count"] += 1
+        raise _FakeCopilotBadRequestError()
+
+    monkeypatch.setattr(agent, "_interruptible_api_call", _fake_api_call)
+
+    result = agent.run_conversation("Say OK")
+
+    assert result["completed"] is False
+    assert result["failed"] is True
+    assert "not supported" in (result["error"] or "").lower()
+    assert calls["count"] == 1
+    assert agent.api_mode == "codex_responses"
+
 
 
 def test_dump_api_request_debug_uses_responses_url(monkeypatch, tmp_path):

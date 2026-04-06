@@ -1132,21 +1132,17 @@ def copilot_model_api_mode(
     catalog: Optional[list[dict[str, Any]]] = None,
     api_key: Optional[str] = None,
 ) -> str:
-    """Determine the API mode for a Copilot model.
+    """Determine the preferred API mode for a Copilot model.
 
-    Uses the model ID pattern (matching opencode's approach) as the
-    primary signal.  Falls back to the catalog's ``supported_endpoints``
-    only for models not covered by the pattern check.
+    Prefer ``/chat/completions`` when Copilot advertises it. Only use
+    Responses when the catalog shows that chat completions are unavailable
+    but ``/responses`` exists. If we cannot inspect the catalog, default to
+    chat completions.
     """
     normalized = normalize_copilot_model_id(model_id, catalog=catalog, api_key=api_key)
     if not normalized:
         return "chat_completions"
 
-    # Primary: model ID pattern (matches opencode's shouldUseCopilotResponsesApi)
-    if _should_use_copilot_responses_api(normalized):
-        return "codex_responses"
-
-    # Secondary: check catalog for non-GPT-5 models (Claude via /v1/messages, etc.)
     if catalog is None and api_key:
         catalog = fetch_github_model_catalog(api_key=api_key)
 
@@ -1158,9 +1154,12 @@ def copilot_model_api_mode(
                 for endpoint in (catalog_entry.get("supported_endpoints") or [])
                 if str(endpoint).strip()
             }
-            # For non-GPT-5 models, check if they only support messages API
+            if "/chat/completions" in supported_endpoints:
+                return "chat_completions"
             if "/v1/messages" in supported_endpoints and "/chat/completions" not in supported_endpoints:
                 return "anthropic_messages"
+            if "/responses" in supported_endpoints:
+                return "codex_responses"
 
     return "chat_completions"
 

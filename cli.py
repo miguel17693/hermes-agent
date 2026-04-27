@@ -1033,6 +1033,12 @@ from agent.skill_commands import (
 
 _skill_commands = scan_skill_commands()
 
+from hermes_cli.markdown_commands import (
+    discover_markdown_commands,
+    expand_markdown_command,
+)
+_markdown_commands = discover_markdown_commands()
+
 
 def _get_plugin_cmd_handler_names() -> set:
     """Return plugin command names (without slash prefix) for dispatch matching."""
@@ -4510,6 +4516,19 @@ class HermesCLI:
                         self._pending_input.put(msg)
                 else:
                     self.console.print(f"[bold red]Failed to load skill for {base_cmd}[/]")
+            # Check for markdown-defined custom commands (~/.hermes/commands/*.md)
+            elif base_cmd.lstrip("/") in _markdown_commands:
+                user_args = cmd_original[len(base_cmd):].strip()
+                msg = expand_markdown_command(
+                    base_cmd.lstrip("/"), user_args, _markdown_commands
+                )
+                if msg:
+                    md_name = base_cmd.lstrip("/")
+                    print(f"\n📝 Loading command: /{md_name}")
+                    if hasattr(self, '_pending_input'):
+                        self._pending_input.put(msg)
+                else:
+                    self.console.print(f"[bold red]Failed to expand markdown command {base_cmd}[/]")
             else:
                 # Prefix matching: if input uniquely identifies one command, execute it.
                 # Matches against both built-in COMMANDS and installed skill commands so

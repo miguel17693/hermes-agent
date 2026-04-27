@@ -1294,6 +1294,12 @@ def build_anthropic_kwargs(
         kwargs["system"] = system
 
     if anthropic_tools:
+        # Cache the tools array (native Anthropic only): mark the LAST tool with
+        # cache_control. Anthropic caches everything up to and including this
+        # breakpoint, which gives us free caching of the (large) tools schema
+        # across turns. OpenRouter does not support this, so it's gated to the
+        # native Anthropic build_anthropic_kwargs path.
+        anthropic_tools[-1]["cache_control"] = {"type": "ephemeral"}
         kwargs["tools"] = anthropic_tools
         # Map OpenAI tool_choice to Anthropic format
         if tool_choice == "auto" or tool_choice is None:

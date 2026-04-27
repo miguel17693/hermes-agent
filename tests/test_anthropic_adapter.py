@@ -1325,3 +1325,40 @@ class TestToolChoice:
             tool_choice="search",
         )
         assert kwargs["tool_choice"] == {"type": "tool", "name": "search"}
+
+
+class TestToolsArrayCacheControl:
+    """Verify the tools array gets a cache_control breakpoint on the last tool
+    so Anthropic caches the (large) tools schema across turns."""
+
+    def _tools(self):
+        return [
+            {"name": "read_file", "description": "Read a file",
+             "parameters": {"type": "object", "properties": {}}},
+            {"name": "search_files", "description": "Search files",
+             "parameters": {"type": "object", "properties": {}}},
+        ]
+
+    def test_last_tool_has_cache_control(self):
+        kwargs = build_anthropic_kwargs(
+            model="claude-opus-4-5",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=self._tools(),
+            max_tokens=1024,
+            reasoning_config=None,
+        )
+        assert "tools" in kwargs
+        assert kwargs["tools"][-1].get("cache_control") == {"type": "ephemeral"}
+        # Earlier tools must NOT have a cache_control marker
+        for t in kwargs["tools"][:-1]:
+            assert "cache_control" not in t
+
+    def test_no_tools_no_cache_marker(self):
+        kwargs = build_anthropic_kwargs(
+            model="claude-opus-4-5",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=None,
+            max_tokens=1024,
+            reasoning_config=None,
+        )
+        assert "tools" not in kwargs

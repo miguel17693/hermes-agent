@@ -4376,6 +4376,8 @@ class HermesCLI:
             self._handle_personality_command(cmd_original)
         elif canonical == "plan":
             self._handle_plan_command(cmd_original)
+        elif canonical == "plan-mode":
+            self._handle_plan_mode_command(cmd_original)
         elif canonical == "retry":
             retry_msg = self.retry_last()
             if retry_msg and hasattr(self, '_pending_input'):
@@ -4580,6 +4582,30 @@ class HermesCLI:
         
         return True
     
+    def _handle_plan_mode_command(self, cmd: str):
+        """Toggle read-only plan mode (blocks write_file/patch/terminal/etc)."""
+        parts = cmd.strip().split(maxsplit=1)
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        try:
+            from model_tools import set_plan_mode, is_plan_mode_enabled
+        except Exception as exc:
+            self.console.print(f"[bold red]plan-mode unavailable: {exc}[/]")
+            return
+        current = is_plan_mode_enabled()
+        if arg in ("on", "1", "true", "yes"):
+            new = True
+        elif arg in ("off", "0", "false", "no"):
+            new = False
+        elif arg == "":
+            new = not current
+        else:
+            self.console.print(f"[yellow]Usage: /plan-mode [on|off][/]  (current: {'ON' if current else 'OFF'})")
+            return
+        set_plan_mode(new)
+        self.plan_mode = new
+        state = "[bold green]ON[/]" if new else "[dim]OFF[/]"
+        self.console.print(f"  📋 Plan mode {state} — write tools {'blocked' if new else 'allowed'}")
+
     def _handle_plan_command(self, cmd: str):
         """Handle /plan [request] — load the bundled plan skill."""
         parts = cmd.strip().split(maxsplit=1)

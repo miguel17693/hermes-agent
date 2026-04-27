@@ -1157,6 +1157,7 @@ class HermesCLI:
         resume: str = None,
         checkpoints: bool = False,
         pass_session_id: bool = False,
+        plan_mode: bool = False,
     ):
         """
         Initialize the Hermes CLI.
@@ -1293,6 +1294,13 @@ class HermesCLI:
         self.checkpoints_enabled = checkpoints or cp_cfg.get("enabled", False)
         self.checkpoint_max_snapshots = cp_cfg.get("max_snapshots", 50)
         self.pass_session_id = pass_session_id
+        # Plan mode: read-only — strips write tools from schema. Toggle with /plan.
+        self.plan_mode = bool(plan_mode)
+        try:
+            from model_tools import set_plan_mode as _set_plan_mode
+            _set_plan_mode(self.plan_mode)
+        except Exception:
+            pass
         
         # Ephemeral system prompt: env var takes precedence, then config
         self.system_prompt = (
@@ -8439,6 +8447,7 @@ def main(
         resume=resume,
         checkpoints=checkpoints,
         pass_session_id=pass_session_id,
+        plan_mode=plan,
     )
 
     if parsed_skills:

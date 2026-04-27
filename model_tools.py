@@ -350,6 +350,10 @@ def get_tool_definitions(
     global _last_resolved_tool_names
     _last_resolved_tool_names = [t["function"]["name"] for t in filtered_tools]
 
+    # Plan mode: strip write-capable tools so the model can only inspect.
+    if _PLAN_MODE_ENABLED:
+        filtered_tools = filter_tools_for_plan_mode(filtered_tools)
+
     return filtered_tools
 
 
@@ -363,6 +367,62 @@ def get_tool_definitions(
 # so if something slips through, the LLM sees a sensible message.
 _AGENT_LOOP_TOOLS = {"todo", "memory", "session_search", "delegate_task"}
 _READ_SEARCH_TOOLS = {"read_file", "search_files"}
+
+
+# =============================================================================
+# Plan mode (read-only)
+# =============================================================================
+#
+# When --plan / /plan is active, write-capable tools are stripped from the
+# schema sent to the model and any that slip through are blocked at dispatch
+# time.  Read tools, browser snapshots, search, and todo (planning helpers)
+# are kept.  ``terminal`` is removed because it can mutate state — we tell
+# the model to use read_file / search_files instead.
+
+# Tools that can mutate state and must be removed in plan mode.
+_PLAN_MODE_BLOCKED_TOOLS: set = {
+    "write_file",
+    "patch",
+    "send_message",
+    "execute_code",
+    "browser_click",
+    "browser_type",
+    "browser_press",
+    "terminal",
+    # memory and todo write actions are agent-loop tools; the agent loop
+    # checks plan mode before applying mutations.  We keep their schemas so
+    # the model can still query/list, but block dispatch for write actions.
+}
+
+# Process-global plan-mode flag.  Set by HermesCLI.__init__ when --plan is
+# passed; toggled at runtime by /plan command.  Kept as a module global so
+# handle_function_call() can gate dispatch without threading the flag through
+# every call site.
+_PLAN_MODE_ENABLED: bool = False
+
+
+def set_plan_mode(enabled: bool) -> None:
+    """Enable/disable plan mode (read-only) globally."""
+    global _PLAN_MODE_ENABLED
+    _PLAN_MODE_ENABLED = bool(enabled)
+
+
+def is_plan_mode_enabled() -> bool:
+    return _PLAN_MODE_ENABLED
+
+
+def filter_tools_for_plan_mode(tool_schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Strip write-capable tools from a tool schema list for plan mode.
+
+    Keeps read-only tools (read_file, search_files, browser_snapshot, etc.).
+    Removes anything in ``_PLAN_MODE_BLOCKED_TOOLS``.
+    """
+    if not tool_schemas:
+        return tool_schemas
+    return [
+        td for td in tool_schemas
+        if td.get("function", {}).get("name") not in _PLAN_MODE_BLOCKED_TOOLS
+    ]
 
 
 # =========================================================================
@@ -483,6 +543,15 @@ def handle_function_call(
     """
     # Coerce string arguments to their schema-declared types (e.g. "42"→42)
     function_args = coerce_tool_args(function_name, function_args)
+
+    # Plan mode dispatch guard — block write-capable tools at runtime even if
+    # the model somehow calls one (e.g. cached tool list from earlier turn).
+    if _PLAN_MODE_ENABLED and function_name in _PLAN_MODE_BLOCKED_TOOLS:
+        return json.dumps({
+            "error": f"{function_name} is blocked in plan mode (read-only). "
+                     "Use read_file or search_files to inspect, or exit plan "
+                     "mode with /plan to enable writes.",
+        })
 
     # Notify the read-loop tracker when a non-read/search tool runs,
     # so the *consecutive* counter resets (reads after other work are fine).
